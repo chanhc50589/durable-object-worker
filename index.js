@@ -1,63 +1,185 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 export class Store extends DurableObject {
-  async create(value) {
+  #isKey(key) {
+    return typeof key === "string" && key.trim().length > 0 && key !== "data";
+  }
+
+  async read(key) {
+    const records = await this.ctx.storage.get("records") ?? new Map();
+
+    // Reserved aggregate read; "data" cannot be used as a stored key.
+    if (key === "data") {
+      return {
+        success: true,
+        data: Object.fromEntries(records),
+      };
+    }
+
+    if (!this.#isKey(key) || !records.has(key)) {
+      return { success: false };
+    }
+
+    return {
+      success: true,
+      data: { [key]: records.get(key) },
+    };
+  }
+
+  async update(key, value) {
+    if (!this.#isKey(key)) return { success: false };
+
     return this.ctx.storage.transaction(async (tx) => {
-      if ((await tx.get("value")) !== undefined) return false;
-      await tx.put("value", value);
-      return true;
+      const records = await tx.get("records") ?? new Map();
+      const record = records.get(key) ?? { value: [] };
+
+      // update() appends, so the current value must be an array.
+      if (!Array.isArray(record.value)) return { success: false };
+
+      if (
+        record.set?.type === "queue" &&
+        record.value.length >= record.set.qty
+      ) {
+        return { success: false };
+      }
+
+      record.value.push(value);
+      records.set(key, record);
+      await tx.put("records", records);
+
+      return { success: true };
     });
   }
 
-  async read() {
-    const value = await this.ctx.storage.get("value");
-    return value === undefined
-      ? { found: false }
-      : { found: true, value };
-  }
+  async set(key, config) {
+    if (
+      !this.#isKey(key) ||
+      config?.type !== "queue" ||
+      !Number.isInteger(config.qty) ||
+      config.qty < 1
+    ) {
+      return { success: false };
+    }
 
-  async update(value) {
     return this.ctx.storage.transaction(async (tx) => {
-      if ((await tx.get("value")) === undefined) return false;
-      await tx.put("value", value);
-      return true;
+      const records = await tx.get("records") ?? new Map();
+      const record = records.get(key) ?? { value: [] };
+
+      if (!Array.isArray(record.value)) return { success: false };
+
+      record.set = { type: "queue", qty: config.qty };
+      record.value = record.value.slice(0, config.qty);
+
+      records.set(key, record);
+      await tx.put("records", records);
+
+      return { success: true };
     });
   }
 
-  async delete() {
-    return this.ctx.storage.delete("value");
+  async shift(key) {
+    return this.#removeArrayElement(key, "shift");
+  }
+
+  async pop(key) {
+    return this.#removeArrayElement(key, "pop");
+  }
+
+  async #removeArrayElement(key, method) {
+    if (!this.#isKey(key)) return { success: false };
+
+    return this.ctx.storage.transaction(async (tx) => {
+      const records = await tx.get("records") ?? new Map();
+      const record = records.get(key);
+
+      if (!record || !Array.isArray(record.value) || record.value.length === 0) {
+        return { success: false };
+      }
+
+      record.value[method]();
+      records.set(key, record);
+      await tx.put("records", records);
+
+      return { success: true };
+    });
+  }
+
+  async replace(key, value) {
+    if (!this.#isKey(key)) return { success: false };
+
+    return this.ctx.storage.transaction(async (tx) => {
+      const records = await tx.get("records") ?? new Map();
+      const record = records.get(key) ?? {};
+
+      if (record.set?.type === "queue") {
+        const values = Array.isArray(value) ? value : [value];
+        record.value = values.slice(0, record.set.qty);
+      } else {
+        record.value = value;
+      }
+
+      records.set(key, record);
+      await tx.put("records", records);
+
+      return { success: true };
+    });
+  }
+
+  async delete(key) {
+    if (!this.#isKey(key)) return { success: false };
+
+    return this.ctx.storage.transaction(async (tx) => {
+      const records = await tx.get("records") ?? new Map();
+
+      if (!records.has(key)) return { success: false };
+
+      records.delete(key);
+      await tx.put("records", records);
+
+      return { success: true };
+    });
   }
 }
 
 export class StoreService extends WorkerEntrypoint {
-  #object(key) {
-    const id = this.env.STORE.idFromName(key);
+  #object() {
+    const id = this.env.STORE.idFromName("store");
     return this.env.STORE.get(id);
   }
 
-  async create(key, value) {
-    return this.#object(key).create(value);
+  read(key) {
+    return this.#object().read(key);
   }
 
-  async read(key) {
-    return this.#object(key).read();
+  update(key, value) {
+    return this.#object().update(key, value);
   }
 
-  async update(key, value) {
-    return this.#object(key).update(value);
+  set(key, config) {
+    return this.#object().set(key, config);
   }
 
-  async delete(key) {
-    return this.#object(key).delete();
+  shift(key) {
+    return this.#object().shift(key);
   }
 
-  // HTTP isn't used for this service binding.
+  pop(key) {
+    return this.#object().pop(key);
+  }
+
+  replace(key, value) {
+    return this.#object().replace(key, value);
+  }
+
+  delete(key) {
+    return this.#object().delete(key);
+  }
+
   async fetch() {
     return new Response(null, { status: 404 });
   }
 }
 
-// Wrangler expects a default entrypoint; this one doesn't serve an HTTP API.
 export default class extends WorkerEntrypoint {
   async fetch() {
     return new Response(null, { status: 404 });
