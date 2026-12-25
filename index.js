@@ -1,5 +1,17 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
+function removeDuplicatesByProperty(arr, property = null) {
+  const seen = new Set();
+
+  return arr.filter((item) => {
+    const value = property === null ? item : item?.[property];
+
+    if (seen.has(value)) return false;
+    seen.add(value);
+    return true;
+  });
+}
+
 export class Store extends DurableObject {
   #isKey(key) {
     return typeof key === "string" && key.trim().length > 0 && key !== "data";
@@ -36,11 +48,11 @@ export class Store extends DurableObject {
       // update() appends, so the current value must be an array.
       if (!Array.isArray(record.value)) return { success: false };
 
-      if (
-        record.set?.type === "queue" &&
-        record.value.length >= record.set.qty
-      ) {
-        return { success: false };
+      // Keep the newest items: remove the oldest item(s) before appending.
+      if (record.set?.type === "queue") {
+        while (record.value.length >= record.set.qty) {
+          record.value.shift();
+        }
       }
 
       record.value.push(value);
@@ -50,6 +62,17 @@ export class Store extends DurableObject {
       return { success: true };
     });
   }
+
+async getValue(key) {
+  if (!this.#isKey(key)) return { success: false };
+
+  const records = await this.ctx.storage.get("records") ?? new Map();
+  const record = records.get(key);
+
+  if (!record) return { success: false };
+
+  return { success: true, value: record.value };
+}
 
   async set(key, config) {
     if (
@@ -68,8 +91,27 @@ export class Store extends DurableObject {
       if (!Array.isArray(record.value)) return { success: false };
 
       record.set = { type: "queue", qty: config.qty };
-      record.value = record.value.slice(0, config.qty);
+      record.value = record.value.slice(-config.qty); // head (0, config.qty);
 
+      records.set(key, record);
+      await tx.put("records", records);
+
+      return { success: true };
+    });
+  }
+
+  async dedupe(key, property = null) {
+    if (!this.#isKey(key)) return { success: false };
+
+    return this.ctx.storage.transaction(async (tx) => {
+      const records = await tx.get("records") ?? new Map();
+      const record = records.get(key);
+
+      if (!record || !Array.isArray(record.value)) {
+        return { success: false };
+      }
+
+      record.value = removeDuplicatesByProperty(record.value, property);
       records.set(key, record);
       await tx.put("records", records);
 
@@ -113,7 +155,7 @@ export class Store extends DurableObject {
 
       if (record.set?.type === "queue") {
         const values = Array.isArray(value) ? value : [value];
-        record.value = values.slice(0, record.set.qty);
+        record.value = values.slice(-record.set.qty); // head (0, record.set.qty);
       } else {
         record.value = value;
       }
@@ -155,8 +197,16 @@ export class StoreService extends WorkerEntrypoint {
     return this.#object().update(key, value);
   }
 
+getValue(key) {
+  return this.#object().getValue(key);
+}
+
   set(key, config) {
     return this.#object().set(key, config);
+  }
+
+  dedupe(key, property = null) {
+    return this.#object().dedupe(key, property);
   }
 
   shift(key) {
